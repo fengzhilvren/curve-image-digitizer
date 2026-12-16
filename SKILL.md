@@ -14,18 +14,27 @@ description: 从只有位图的科研曲线图或竖棒图中恢复数据并重�
 
 ## 2. 运行时怎么做（照这个顺序）
 
-1. **找输入**：在平台给的输入目录里找 `*.png`/`*.jpg` 与 `meta.json`（通常就在任务提示给出的 `/input` 或当前工作目录；名字可能带 case 前缀）。找不到就先 `ls` 一遍再动手。
-2. **跑脚本**（脚本在 Skill 目录内，路径用实际位置，例如 `/skills/weekly-skill/digitize.py` 或提交目录里的 `digitize.py`）：
+1. **找输入**：在平台给的输入目录里找 `*.png`/`*.jpg` 与 `meta.json`（通常就在任务提示给出的 `/input` 或当前工作目录）。
+2. **跑脚本**（脚本在 Skill 目录内，路径用实际位置：平台挂载的 Skill 目录如 `/skills/weekly-skill/`，或提交目录）：
+
+   **推荐一条命令**（自动找图与 meta、默认写到 `/app/output`）：
+
+   ```
+   python /skills/weekly-skill/run.py
+   ```
+
+   固定接口（题面约定的调用方式，三个位置参数，不要改顺序）：
 
    ```
    python digitize.py <图片> <meta.json> <输出目录>
    ```
 
-   输出目录用平台要求的输出目录（如 `/app/output`）。三个位置参数固定，不要改顺序。
-   如果平台自己按 `digitize.py <图片> <meta.json> <输出目录>` 调用，效果相同。
+   例：`python /skills/weekly-skill/digitize.py /input/figure.png /input/meta.json /app/output`
 3. **看 `result.json`**：`status` 为 `success` 才直接交付；`partial` 先读 `uncertainties` 按第 5 节补救再重跑一次。
 4. **确认产物真实存在**：`data.csv` 首行必须是 `series,x,y`，有数据行；`figure.svg` 存在且能被解析（自检里 `self_check.ok=true`）。缺文件或为空 → 重跑并查错。
 5. 在最终回复里说明：输出文件路径、`status`、任何 `uncertainties`。
+
+**缺依赖时**：脚本需要 `numpy`（必需）、`Pillow` 或 `matplotlib`（读图至少其一）、`matplotlib`（可选，只影响矢量重绘质量）。缺包先 `pip install numpy matplotlib pillow`（无网络则跳过：matplotlib 缺失时脚本会自动改用内置的手写 SVG 生成器，Pillow 缺失时自动改用 matplotlib 或内置 PNG 解码，功能仍可用）。
 
 ## 3. 输入
 
