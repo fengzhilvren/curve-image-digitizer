@@ -36,6 +36,8 @@ description: 从只有位图的科研曲线图或竖棒图中恢复数据并重�
 
 **缺依赖时**：脚本需要 `numpy`（必需）、`Pillow` 或 `matplotlib`（读图至少其一）、`matplotlib`（可选，只影响矢量重绘质量）。缺包先 `pip install numpy matplotlib pillow`（无网络则跳过：matplotlib 缺失时脚本会自动改用内置的手写 SVG 生成器，Pillow 缺失时自动改用 matplotlib 或内置 PNG 解码，功能仍可用）。
 
+**没有执行环境时**（shell/Python 不可用，或上面两步都跑不起来）：改走 `references/manual-fallback.md` 的手工流程——按刻度内插读点、按模板手写 SVG（只用 `<text>`/`<path>`/`<rect>`）、`status` 写 `partial` 并在 `uncertainties` 写明「手工读数」。无论走哪条路，三个产物必须真实生成并在最终回复给出路径。
+
 ## 3. 输入
 
 - `meta.json` 键名会因来源而变。脚本内置归一化解析，兼容：
