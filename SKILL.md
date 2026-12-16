@@ -30,6 +30,8 @@ description: 从只有位图的科研曲线图或竖棒图中恢复数据并重�
    ```
 
    例：`python /skills/weekly-skill/digitize.py /input/figure.png /input/meta.json /app/output`
+
+   没有任何第三方包也能跑：`digitize.py` 发现缺 `numpy` 时会自动转交同目录的 `digitize_lite.py`（纯标准库实现：自带 PNG 解码、标定、取点、手写 SVG，CLI 与输出完全相同，只支持 PNG）。也可以直接 `python digitize_lite.py <图片> <meta.json> <输出目录>`。
 3. **看 `result.json`**：`status` 为 `success` 才直接交付；`partial` 先读 `uncertainties` 按第 5 节补救再重跑一次。
 4. **确认产物真实存在**：`data.csv` 首行必须是 `series,x,y`，有数据行；`figure.svg` 存在且能被解析（自检里 `self_check.ok=true`）。缺文件或为空 → 重跑并查错。
 5. 在最终回复里说明：输出文件路径、`status`、任何 `uncertainties`。
