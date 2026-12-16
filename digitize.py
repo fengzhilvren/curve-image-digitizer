@@ -38,10 +38,32 @@ try:
 except Exception:  # pragma: no cover
     Image = None
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib as mpl
-from matplotlib.figure import Figure
+# ---------------------------------------------------------------------------
+# matplotlib: use a writable config dir (sandboxes often have a read-only
+# HOME) and degrade gracefully when matplotlib is not installed at all.
+# ---------------------------------------------------------------------------
+_HAVE_MPL = False
+mpl = None
+Figure = None
+try:
+    import tempfile as _tempfile
+    _cfg = os.path.join(_tempfile.gettempdir(), "mplconfig_digitize")
+    try:
+        os.makedirs(_cfg, exist_ok=True)
+        os.environ.setdefault("MPLCONFIGDIR", _cfg)
+        if not os.access(_cfg, os.W_OK):
+            os.environ["MPLCONFIGDIR"] = _cfg
+    except Exception:
+        pass
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib as mpl
+    from matplotlib.figure import Figure
+    _HAVE_MPL = True
+except Exception:  # pragma: no cover
+    _HAVE_MPL = False
+    mpl = None
+    Figure = None
 
 try:
     from scipy import ndimage as _ndi
@@ -458,18 +480,95 @@ def load_meta(path):
 # --------------------------------------------------------------------------
 # image utilities
 # --------------------------------------------------------------------------
+def _read_png_pure(path):
+    """Minimal pure-python PNG reader (8-bit, non-interlaced, grey/RGB/RGBA)."""
+    import struct
+    import zlib
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise RuntimeError("not a PNG file and PIL/matplotlib are unavailable")
+    pos = 8
+    idat = b""
+    w = h = bitd = ctype = None
+    inter = 0
+    pf = None
+    while pos < len(data):
+        ln = struct.unpack(">I", data[pos:pos + 4])[0]
+        typ = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + ln]
+        pos += 12 + ln
+        if typ == b"IHDR":
+            w, h, bitd, ctype, _comp, _filt, inter = struct.unpack(">IIBBBBB", chunk)
+        elif typ == b"IDAT":
+            idat += chunk
+        elif typ == b"PLTE":
+            pf = chunk
+        elif typ == b"IEND":
+            break
+    if bitd != 8 or ctype not in (0, 2, 4, 6) or inter:
+        raise RuntimeError("unsupported PNG (bit depth %s, colour type %s)" % (bitd, ctype))
+    raw = zlib.decompress(idat)
+    ch = {0: 1, 2: 3, 4: 2, 6: 4}[ctype]
+    stride = w * ch
+    out = bytearray(h * stride)
+    prev = bytearray(stride)
+    p = 0
+    for y in range(h):
+        ft = raw[p]
+        p += 1
+        line = bytearray(raw[p:p + stride])
+        p += stride
+        if ft == 1:
+            for i in range(ch, stride):
+                line[i] = (line[i] + line[i - ch]) & 255
+        elif ft == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif ft == 3:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                line[i] = (line[i] + ((a + prev[i]) >> 1)) & 255
+        elif ft == 4:
+            for i in range(stride):
+                a = line[i - ch] if i >= ch else 0
+                b = prev[i]
+                c = prev[i - ch] if i >= ch else 0
+                pa = abs(b - c)
+                pb = abs(a - c)
+                pc = abs(a + b - 2 * c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 255
+        out[y * stride:(y + 1) * stride] = line
+        prev = line
+    arr = np.frombuffer(bytes(out), dtype=np.uint8).reshape(h, w, ch)
+    if ctype == 0:
+        arr = np.repeat(arr, 3, axis=2)
+    elif ctype == 4:
+        arr = np.repeat(arr[..., :1], 3, axis=2)
+    elif ctype == 6:
+        arr = arr[..., :3]
+    return np.ascontiguousarray(arr, dtype=np.uint8)
+
+
 def load_image_rgb(path):
     if Image is None:
-        # fallback: matplotlib's image reader (float 0..1 or uint8)
-        import matplotlib.image as mpimg
-        arr = np.asarray(mpimg.imread(path))
-        if arr.ndim == 2:
-            arr = np.stack([arr] * 3, axis=-1)
-        if arr.dtype.kind == "f":
-            arr = np.clip(arr[..., :3] * 255.0, 0, 255).astype(np.uint8)
-        else:
-            arr = arr[..., :3].astype(np.uint8)
-        return arr
+        # fallback 1: matplotlib's image reader (float 0..1 or uint8)
+        if _HAVE_MPL:
+            try:
+                import matplotlib.image as mpimg
+                arr = np.asarray(mpimg.imread(path))
+                if arr.ndim == 2:
+                    arr = np.stack([arr] * 3, axis=-1)
+                if arr.dtype.kind == "f":
+                    arr = np.clip(arr[..., :3] * 255.0, 0, 255).astype(np.uint8)
+                else:
+                    arr = arr[..., :3].astype(np.uint8)
+                return arr
+            except Exception:
+                pass
+        # fallback 2: pure-python PNG decoder
+        return _read_png_pure(path)
     im = Image.open(path)
     try:
         im = ImageOps.exif_transpose(im)
@@ -1014,10 +1113,17 @@ def extract_bars(mask, frame, calx, caly):
         ys, xs = np.where(lab == k)
         if ys.size < 12:
             continue
-        top, bot = ys.min(), ys.max()
-        xl, xr = xs.min(), xs.max()
-        if (bot - top) < 2:
+        ymin, ymax = int(ys.min()), int(ys.max())
+        if (ymax - ymin) < 2:
             continue
+        # width profile: ignore thin appendages (error bars, caps) when taking the top/bottom
+        cnt = np.bincount(ys - ymin)
+        present = np.where(cnt > 0)[0]
+        med_w = float(np.median(cnt[present]))
+        wide = cnt >= max(1.0, 0.5 * med_w)
+        top = ymin + int(present[np.argmax(wide[present])])
+        bot = ymin + int(present[len(present) - 1 - np.argmax(wide[present][::-1])])
+        xl, xr = xs.min(), xs.max()
         bars.append({"xl": xl, "xr": xr, "top": top, "bot": bot, "area": ys.size})
     if not bars:
         return []
@@ -1073,8 +1179,123 @@ def fmt_tick(v):
     return s
 
 
+def draw_svg_plain(path, W, H, frame, meta, series_data, xlim, ylim):
+    """Hand-written SVG fallback (no matplotlib). Text is <text>, data are <path>/<rect>."""
+    from xml.sax.saxutils import escape
+    x0, x1, y0, y1 = frame
+    base = float(meta["y"].get("base") or 10)
+    yscale = meta["y"].get("scale")
+    xlo, xhi = float(xlim[0]), float(xlim[1])
+    ylo, yhi = float(ylim[0]), float(ylim[1])
+
+    def mapx(v):
+        if xhi == xlo:
+            return x0
+        return x0 + (x1 - x0) * (float(v) - xlo) / (xhi - xlo)
+
+    def mapy(v):
+        v = float(v)
+        if yhi == ylo:
+            return y1
+        if yscale == "log":
+            v = max(v, 1e-300)
+            lo = max(ylo, 1e-300)
+            hi = max(yhi, 1e-300)
+            t = (math.log(v, base) - math.log(lo, base)) / (math.log(hi, base) - math.log(lo, base))
+        else:
+            t = (v - ylo) / (yhi - ylo)
+        return y1 - (y1 - y0) * t
+
+    def ftxt(v):
+        s = "%.6g" % float(v)
+        return s
+
+    out = []
+    out.append('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" viewBox="0 0 %d %d">' % (W, H, W, H))
+    out.append('<rect x="0" y="0" width="%d" height="%d" fill="#ffffff"/>' % (W, H))
+    out.append('<rect x="%d" y="%d" width="%d" height="%d" fill="none" stroke="#000000" stroke-width="1"/>'
+               % (x0, y0, x1 - x0, y1 - y0))
+    # ticks + labels
+    xt = meta["x"].get("ticks") or []
+    yt = meta["y"].get("ticks") or []
+    xlab = meta["x"].get("tick_labels") or []
+    ylab = meta["y"].get("tick_labels") or []
+    for i, v in enumerate(xt):
+        try:
+            px = mapx(v)
+        except Exception:
+            continue
+        if px < x0 - 2 or px > x1 + 2:
+            continue
+        out.append('<line x1="%.1f" y1="%d" x2="%.1f" y2="%d" stroke="#000000" stroke-width="1"/>' % (px, y1, px, y1 + 5))
+        lab = xlab[i] if i < len(xlab) else ftxt(v)
+        out.append('<text x="%.1f" y="%d" font-size="11" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif">%s</text>'
+                   % (px, y1 + 18, escape(str(lab))))
+    for i, v in enumerate(yt):
+        try:
+            py = mapy(v)
+        except Exception:
+            continue
+        if py < y0 - 2 or py > y1 + 2:
+            continue
+        out.append('<line x1="%d" y1="%.1f" x2="%d" y2="%.1f" stroke="#000000" stroke-width="1"/>' % (x0 - 5, py, x0, py))
+        lab = ylab[i] if i < len(ylab) else ftxt(v)
+        out.append('<text x="%d" y="%.1f" font-size="11" text-anchor="end" font-family="DejaVu Sans, Arial, sans-serif">%s</text>'
+                   % (x0 - 8, py + 4, escape(str(lab))))
+    # axis names
+    xname = meta["x"].get("label")
+    yname = meta["y"].get("label")
+    if xname:
+        out.append('<text x="%.1f" y="%d" font-size="12" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif">%s</text>'
+                   % ((x0 + x1) / 2.0, min(H - 6, y1 + 42), escape(str(xname))))
+    if yname:
+        cy = (y0 + y1) / 2.0
+        out.append('<text x="%d" y="%.1f" font-size="12" text-anchor="middle" transform="rotate(-90 %d %.1f)" '
+                   'font-family="DejaVu Sans, Arial, sans-serif">%s</text>'
+                   % (max(12, x0 - 52), cy, max(12, x0 - 52), cy, escape(str(yname))))
+    # series
+    for i, sd in enumerate(series_data):
+        color = sd.get("color") or "#1f77b4"
+        if sd["type"] == "bar":
+            out.append('<g id="series-%d-data">' % i)
+            for b in sd.get("bars") or []:
+                wdata = b.get("width") or 0.5
+                px0 = mapx(float(b["x"]) - wdata / 2.0)
+                px1 = mapx(float(b["x"]) + wdata / 2.0)
+                py = mapy(b["y"])
+                top, bot = min(py, mapy(0.0 if ylo <= 0 <= yhi else ylo)), max(py, mapy(0.0 if ylo <= 0 <= yhi else ylo))
+                out.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" fill="%s" stroke="%s" stroke-width="0.6"/>'
+                           % (px0, top, max(1.0, px1 - px0), max(1.0, bot - top), color, color))
+            out.append('</g>')
+        else:
+            pts = sd.get("points") or []
+            if not pts:
+                continue
+            d = " ".join(("M" if k == 0 else "L") + " %.1f %.1f" % (mapx(p[0]), mapy(p[1])) for k, p in enumerate(pts))
+            out.append('<g id="series-%d-data"><path d="%s" fill="none" stroke="%s" stroke-width="1.4"/></g>'
+                       % (i, d, color))
+    # legend (simple list, top-right inside the frame)
+    names = [sd for sd in series_data if sd.get("name")]
+    if names:
+        lx = x1 - 120
+        ly = y0 + 14
+        lh = 16 * len(names) + 8
+        out.append('<rect x="%d" y="%d" width="118" height="%d" fill="#ffffff" stroke="#bbbbbb" stroke-width="1"/>' % (lx - 6, ly - 12, lh))
+        for k, sd in enumerate(names):
+            yy = ly + k * 16
+            out.append('<rect x="%d" y="%d" width="14" height="8" fill="%s"/>' % (lx - 2, yy - 6, sd.get("color") or "#1f77b4"))
+            out.append('<text x="%d" y="%d" font-size="10" font-family="DejaVu Sans, Arial, sans-serif">%s</text>'
+                       % (lx + 18, yy + 1, escape(str(sd.get("name")))))
+    out.append('</svg>')
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(out))
+    return True
+
+
 def draw_svg(path, W, H, frame, meta, series_data, xlim, ylim):
     """Redraw the figure as editable SVG."""
+    if not _HAVE_MPL:
+        return draw_svg_plain(path, W, H, frame, meta, series_data, xlim, ylim)
     x0, x1, y0, y1 = frame
     rc = {
         "svg.fonttype": "none",
