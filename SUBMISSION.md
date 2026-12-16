@@ -16,7 +16,7 @@
 
 **分工**：`SKILL.md` 是入口（判定适用/不适用、输入键名兼容表、运行时五步、`result.json` 字段与判读、诚实性边界）；`digitize.py` 是主脚本，自包含、零网络、固定 3 个位置参数；`run.py` 是便捷入口（自动找图与 meta、默认写 `/app/output`，内部仍调 `digitize.main`）。
 
-**退化链**：matplotlib 不可用时改用内置手写 SVG（`<text>` + `<path>`/`<rect>`，结构不变）；Pillow 不可用时改用 `matplotlib.image` 或内置 PNG 解码（8-bit 非隔行）；matplotlib 配置目录默认改写 `MPLCONFIGDIR` 到可写临时目录（沙箱 HOME 只读时也能导入）。
+**退化链**：`numpy` 不可用时 `digitize.py` 自动转交 `digitize_lite.py`（纯标准库：zlib 解 PNG、纯 Python 掩膜/标定/取点、手写 SVG）；matplotlib 不可用时改用内置手写 SVG（`<text>` + `<path>`/`<rect>`，结构不变）；Pillow 不可用时改用 `matplotlib.image` 或内置 PNG 解码；matplotlib 配置目录默认改写 `MPLCONFIGDIR` 到可写临时目录（沙箱 HOME 只读时也能导入）；完全没有执行环境时按 `references/manual-fallback.md` 手工交付。
 
 **主要步骤与判断规则**：
 
