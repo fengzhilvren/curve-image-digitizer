@@ -31,7 +31,12 @@ import json
 import math
 import re
 
-import numpy as np
+try:
+    import numpy as np
+    _HAVE_NP = True
+except Exception:  # pragma: no cover
+    np = None
+    _HAVE_NP = False
 
 try:
     from PIL import Image, ImageOps
@@ -1417,7 +1422,8 @@ def check_svg(path, series_names):
         for g in root.findall(".//" + ns + "g"):
             gid = g.get("id") or ""
             if gid.startswith("series-") and "-data" in gid:
-                paths = g.findall(".//" + ns + "path")
+                paths = g.findall(".//" + ns + "path") + g.findall(".//" + ns + "rect") \
+                    + g.findall(".//" + ns + "polyline") + g.findall(".//" + ns + "line")
                 gids.append((gid, len(paths)))
         info["data_groups"] = gids
         all_text_blob = " ".join(texts)
@@ -1456,6 +1462,14 @@ def main(argv):
     if len(argv) != 4:
         sys.stderr.write("usage: digitize.py <image> <meta.json> <outdir>\n")
         return 2
+    if not _HAVE_NP:
+        # no numpy: delegate to the pure-standard-library implementation
+        try:
+            import digitize_lite
+            return digitize_lite.main(argv)
+        except Exception as e:  # pragma: no cover
+            sys.stderr.write("numpy missing and digitize_lite unavailable: %s\n" % e)
+            return 1
     img_path, meta_path, outdir = argv[1], argv[2], argv[3]
     os.makedirs(outdir, exist_ok=True)
     csv_path = os.path.join(outdir, "data.csv")
