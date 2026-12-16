@@ -14,7 +14,9 @@
 
 ## 好作品
 
-**分工**：`SKILL.md` 是入口（判定适用/不适用、输入键名兼容表、调用方式、判读 `result.json` 的规则、诚实性边界）；`digitize.py` 是唯一脚本，自包含、零网络、固定 3 个位置参数。
+**分工**：`SKILL.md` 是入口（判定适用/不适用、输入键名兼容表、运行时五步、`result.json` 字段与判读、诚实性边界）；`digitize.py` 是主脚本，自包含、零网络、固定 3 个位置参数；`run.py` 是便捷入口（自动找图与 meta、默认写 `/app/output`，内部仍调 `digitize.main`）。
+
+**退化链**：matplotlib 不可用时改用内置手写 SVG（`<text>` + `<path>`/`<rect>`，结构不变）；Pillow 不可用时改用 `matplotlib.image` 或内置 PNG 解码（8-bit 非隔行）；matplotlib 配置目录默认改写 `MPLCONFIGDIR` 到可写临时目录（沙箱 HOME 只读时也能导入）。
 
 **主要步骤与判断规则**：
 
@@ -41,6 +43,8 @@
 | prop | y 按框高比例（无 y 刻度） | `success`；按高度比 0–1 标定，误差最大 0.0034 |
 
 另用改写过的 meta（`meta.axes.x.tick_values`、颜色写成 `[31,119,180]`、`series` 写成字典）复跑同一张图，结果一致，验证了键名兼容层。
+
+**退化路径实测**：关闭 matplotlib 后同一张图仍 `success`（手写 SVG，自检 `ok=true`、20 个 `<text>`、2 个系列数据组）；去掉 Pillow 后竖棒图仍 `success`（走 `matplotlib.image`）；内置 PNG 解码结果与 PIL 逐像素一致；`run.py` 自动找到图与 meta 并写出三个产物（`success`）。
 
 **仍会失败/受限的情况**（如实列出）：
 
