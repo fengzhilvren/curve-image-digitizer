@@ -459,6 +459,17 @@ def load_meta(path):
 # image utilities
 # --------------------------------------------------------------------------
 def load_image_rgb(path):
+    if Image is None:
+        # fallback: matplotlib's image reader (float 0..1 or uint8)
+        import matplotlib.image as mpimg
+        arr = np.asarray(mpimg.imread(path))
+        if arr.ndim == 2:
+            arr = np.stack([arr] * 3, axis=-1)
+        if arr.dtype.kind == "f":
+            arr = np.clip(arr[..., :3] * 255.0, 0, 255).astype(np.uint8)
+        else:
+            arr = arr[..., :3].astype(np.uint8)
+        return arr
     im = Image.open(path)
     try:
         im = ImageOps.exif_transpose(im)
@@ -899,6 +910,33 @@ def clean_mask(mask, frame, want="line"):
     return keep
 
 
+def auto_colors(rgb, bg, frame, k):
+    """Heuristic fallback: dominant saturated colours inside the plot frame."""
+    if k <= 0:
+        return []
+    x0, x1, y0, y1 = frame
+    sub = rgb[y0:y1 + 1, x0:x1 + 1].reshape(-1, 3).astype(int)
+    sat = sub.max(axis=1) - sub.min(axis=1)
+    sel = sub[sat > 40]
+    if sel.size == 0:
+        return []
+    q = sel // 16
+    keys = q[:, 0] * 256 + q[:, 1] * 16 + q[:, 2]
+    uniq, counts = np.unique(keys, return_counts=True)
+    order = np.argsort(-counts)
+    centers = []
+    for idx in order[:4000]:
+        key = uniq[idx]
+        col = tuple(int(round(c)) for c in np.median(sel[keys == key], axis=0))
+        if any((col[0] - c[0]) ** 2 + (col[1] - c[1]) ** 2 + (col[2] - c[2]) ** 2 < 60 ** 2
+               for c in centers):
+            continue
+        centers.append(col)
+        if len(centers) >= k:
+            break
+    return centers
+
+
 def extract_line(mask, frame, calx, caly, y_prop=False):
     """Extract (x,y) data for one line series."""
     x0, x1, y0, y1 = frame
@@ -1203,20 +1241,22 @@ def main(argv):
     svg_path = os.path.join(outdir, "figure.svg")
     res_path = os.path.join(outdir, "result.json")
 
-    result = {"case_id": None, "status": "failed", "result": {}, "uncertainties": [], "warnings": []}
+    dbg = {"case_id": None, "status": "failed", "result": {}, "uncertainties": [], "warnings": []}
     try:
         meta = load_meta(meta_path)
-        result["case_id"] = meta.get("case_id")
-        result["warnings"].extend(meta.get("warnings", []))
+        dbg["case_id"] = meta.get("case_id")
+        dbg["warnings"].extend(meta.get("warnings", []))
     except Exception as e:
         meta = normalize_meta({})
-        result["warnings"].append("meta parse error: %s" % e)
+        dbg["warnings"].append("meta parse error: %s" % e)
 
     try:
         rgb = load_image_rgb(img_path)
     except Exception as e:
-        result["uncertainties"].append("cannot read image: %s" % e)
-        write_result(res_path, result)
+        dbg["uncertainties"].append("cannot read image: %s" % e)
+        write_result(res_path, {"case_id": dbg.get("case_id"), "result": {},
+                                "evidence": [], "status": "failed",
+                                "uncertainties": dbg["uncertainties"]})
         return 1
 
     H, W = rgb.shape[:2]
@@ -1232,19 +1272,21 @@ def main(argv):
         nonbg = (np.abs(rgb.astype(float) - bg).sum(axis=2) > 30)
         ys, xs = np.where(nonbg)
         if ys.size == 0:
-            result["uncertainties"].append("no plot frame and no non-background pixels")
-            write_result(res_path, result)
+            dbg["uncertainties"].append("no plot frame and no non-background pixels")
+            write_result(res_path, {"case_id": dbg.get("case_id"), "result": {},
+                                    "evidence": [], "status": "failed",
+                                    "uncertainties": dbg["uncertainties"]})
             return 1
         frame = [int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())]
-        result["uncertainties"].append("frame not detected by long lines; using non-background bbox")
+        dbg["uncertainties"].append("frame not detected by long lines; using non-background bbox")
     x0, x1, y0, y1 = frame
-    result["frame_px"] = frame
+    dbg["frame_px"] = frame
 
     # ticks
     tick_px_x = meta["x"].get("tick_px") or detect_ticks(dark, frame, "x")
     tick_px_y = meta["y"].get("tick_px") or detect_ticks(dark, frame, "y")
-    result["tick_px_x"] = list(map(float, tick_px_x)) if tick_px_x else []
-    result["tick_px_y"] = list(map(float, tick_px_y)) if tick_px_y else []
+    dbg["tick_px_x"] = list(map(float, tick_px_x)) if tick_px_x else []
+    dbg["tick_px_y"] = list(map(float, tick_px_y)) if tick_px_y else []
 
     # --- calibration ---
     calx = None
@@ -1270,7 +1312,7 @@ def main(argv):
         b = (x1 - x0) / (hi - lo) if hi != lo else 1.0
         calx = {"a": float(x0) - b * lo, "b": b, "scale": "linear",
                 "base": 10, "n_inlier": 2, "median_resid": float("nan"), "tol": None}
-        result["uncertainties"].append("x calibration used frame edges + meta/ticks range")
+        dbg["uncertainties"].append("x calibration used frame edges + meta/ticks range")
     # shift so that value at x0 = lo : ensure
     # (fit_axis_ransac already gives a,b)
 
@@ -1284,7 +1326,7 @@ def main(argv):
         if caly is None:
             caly = {"a": float(y1), "b": -float(y1 - y0), "scale": "linear", "base": 10,
                     "n_inlier": 2, "median_resid": 0.0, "tol": None}
-            result["uncertainties"].append("proportional y axis: height ratio [0,1] used")
+            dbg["uncertainties"].append("proportional y axis: height ratio [0,1] used")
     elif yscale == "log":
         base = meta["y"].get("base") or 10
         if tick_px_y and yticks:
@@ -1296,7 +1338,7 @@ def main(argv):
                 caly = fit_axis_ransac(tick_px_y, exp_vals, "log", "y", base=base,
                                        limits=meta["y"].get("limits"), frame_edges=(y0, y1))
                 if caly is not None:
-                    result["uncertainties"].append("log ticks interpreted as exponents 10^v")
+                    dbg["uncertainties"].append("log ticks interpreted as exponents 10^v")
         if caly is None:
             if meta["y"].get("limits"):
                 lo, hi = meta["y"]["limits"]
@@ -1308,7 +1350,7 @@ def main(argv):
             bb = -float(y1 - y0) / (math.log10(hi) - math.log10(lo))
             caly = {"a": y1 - bb * math.log10(lo), "b": bb, "scale": "log", "base": 10,
                     "n_inlier": 2, "median_resid": 0.0, "tol": None}
-            result["uncertainties"].append("y log calibration used frame edges + limits")
+            dbg["uncertainties"].append("y log calibration used frame edges + limits")
     else:
         if tick_px_y and yticks:
             caly = fit_axis_ransac(tick_px_y, yticks, "linear", "y",
@@ -1324,9 +1366,18 @@ def main(argv):
             # pixel y0 (top) -> hi ; y1 (bottom) -> lo
             caly["b"] = -(y1 - y0) / (hi - lo) if hi != lo else -1.0
             caly["a"] = y1 - caly["b"] * lo
-            result["uncertainties"].append("y calibration used frame edges + meta/ticks range")
+            dbg["uncertainties"].append("y calibration used frame edges + meta/ticks range")
 
-    result["calibration"] = {"x": calx, "y": caly}
+    dbg["calibration"] = {"x": calx, "y": caly}
+
+    # --- fill missing series colours from the image (heuristic fallback) ---
+    if any(s.get("color") is None for s in meta["series"]):
+        det = auto_colors(rgb, bg, frame, len(meta["series"]))
+        for s in meta["series"]:
+            if s.get("color") is None and det:
+                s["color"] = det.pop(0)
+                dbg["uncertainties"].append(
+                    "series %s colour missing in meta; auto-detected %s" % (s.get("name"), color_to_hex(s["color"])))
 
     # --- series extraction ---
     series_out = []
@@ -1335,11 +1386,11 @@ def main(argv):
     for i, s in enumerate(meta["series"]):
         col = s.get("color")
         if col is None:
-            result["uncertainties"].append("series %s has no color; skipped" % s.get("name"))
+            dbg["uncertainties"].append("series %s has no color; skipped" % s.get("name"))
             continue
         m = series_mask(rgb, col, bg)
         if m is None or not m.any():
-            result["uncertainties"].append("series %s: no pixels matched" % s.get("name"))
+            dbg["uncertainties"].append("series %s: no pixels matched" % s.get("name"))
             series_out.append({"name": s.get("name"), "type": s.get("type") or "line",
                                "color": color_to_hex(col), "points": [], "bars": []})
             continue
@@ -1391,21 +1442,47 @@ def main(argv):
     try:
         draw_svg(svg_path, W, H, frame, meta, series_out, xlim, ylim)
     except Exception as e:
-        result["uncertainties"].append("svg redraw error: %s" % e)
+        dbg["uncertainties"].append("svg redraw error: %s" % e)
 
     chk = check_svg(svg_path, [s["name"] for s in series_out])
-    result["self_check"] = chk
-    result["result"] = {
-        "data_csv": "data.csv",
-        "figure_svg": "figure.svg",
-        "series": [{"name": s["name"], "type": s["type"],
-                    "n_points": len(s.get("points") or s.get("bars") or [])} for s in series_out],
-        "xlim": xlim, "ylim": ylim,
-        "n_rows": len(rows),
-    }
     ok = chk.get("ok") and len(rows) > 0
-    result["status"] = "success" if ok else "partial"
-    write_result(res_path, result)
+    status = "success" if ok else "partial"
+
+    ev = [
+        {"kind": "frame", "detail": "plot frame in pixels [x0, x1, y0, y1] = %s" % (frame,)},
+        {"kind": "calibration", "axis": "x",
+         "detail": {"scale": calx.get("scale"), "n_inlier_ticks": calx.get("n_inlier"),
+                    "median_residual_px": calx.get("median_resid")}},
+        {"kind": "calibration", "axis": "y",
+         "detail": {"scale": caly.get("scale"), "n_inlier_ticks": caly.get("n_inlier"),
+                    "median_residual_px": caly.get("median_resid")}},
+        {"kind": "series", "detail": [{"name": s["name"], "type": s["type"], "color": s["color"],
+                                       "n_points": len(s.get("points") or s.get("bars") or [])}
+                                      for s in series_out]},
+        {"kind": "self_check", "detail": chk},
+    ]
+    out = {
+        "case_id": dbg.get("case_id"),
+        "result": {
+            "data_csv": "data.csv",
+            "figure_svg": "figure.svg",
+            "series": [{"name": s["name"], "type": s["type"],
+                        "n_points": len(s.get("points") or s.get("bars") or [])} for s in series_out],
+            "xlim": [float(v) for v in xlim],
+            "ylim": [float(v) for v in ylim],
+            "n_rows": len(rows),
+            "calibration": dbg.get("calibration"),
+            "self_check": chk,
+            "diagnostics": {"frame_px": dbg.get("frame_px"),
+                            "tick_px_x": dbg.get("tick_px_x"),
+                            "tick_px_y": dbg.get("tick_px_y"),
+                            "warnings": dbg.get("warnings", [])},
+        },
+        "evidence": ev,
+        "status": status,
+        "uncertainties": dbg.get("uncertainties", []),
+    }
+    write_result(res_path, out)
     # outputs exist even when partial -> let the caller collect them
     return 0
 
